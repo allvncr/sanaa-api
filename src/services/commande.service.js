@@ -26,6 +26,32 @@ function mouvementsReservation(commande, utilisateurId) {
   }));
 }
 
+// Mouvements compensatoires qui annulent la réservation de stock encore active d'une commande
+// (journal de stock append-only : on n'efface jamais un mouvement).
+async function mouvementsLiberation(commande, utilisateurId, commentaire) {
+  const reserves = await StockMouvement.aggregate([
+    { $match: { reference_commande_id: commande._id, type: 'reservation' } },
+    {
+      $group: {
+        _id: { produit_id: '$produit_id', variante_id: '$variante_id' },
+        net: { $sum: '$quantite' },
+      },
+    },
+  ]);
+  return reserves
+    .filter((r) => r.net !== 0)
+    .map((r) => ({
+      produit_id: r._id.produit_id,
+      variante_id: r._id.variante_id,
+      pays_id: commande.pays_id,
+      type: 'reservation',
+      quantite: -r.net,
+      reference_commande_id: commande._id,
+      commentaire,
+      saisi_par: utilisateurId,
+    }));
+}
+
 /**
  * Numéro de commande lisible par pays (ex. CI-2026-000123) — section 3.5.
  * Le compteur est incrémenté atomiquement ($inc) sur le document Pays lui-même
@@ -93,13 +119,11 @@ async function resoudreClient(data) {
 }
 
 /**
- * Création d'une commande (retour V0.1) : la saisie rapide de SANAA enregistre
- * des ventes déjà actées — la commande est directement Confirmée et en
- * fabrication (valeurs par défaut du schéma), ce qui déclenche ici même la
- * réservation de stock dans la même transaction que la création (auparavant
- * déclenchée à une transition ultérieure vers Confirmée — voir
- * changerStatutCommande, conservé pour un usage manuel où le statut de
- * création serait explicitement forcé à "Nouvelle").
+ * Création d'une commande. Depuis le 17/11/2026, sans statut explicite elle est
+ * « Nouvelle » (vérifiée puis confirmée via changerStatutCommande, qui réserve
+ * le stock). Une création directement « Confirmee » (import Excel) doit être
+ * demandée avec `statut_commande: 'Confirmee'` : la réservation de stock est
+ * alors faite ici, dans la même transaction que la création.
  */
 async function creer(data, req) {
   if (!data.lignes || data.lignes.length === 0) {
@@ -158,10 +182,11 @@ async function creer(data, req) {
           paiements,
           total: toDecimal128(total),
           reduction: toDecimal128(reduction),
-          // Permet un usage manuel/API en brouillon si explicitement demandé ;
-          // sinon les valeurs par défaut du schéma (Confirmee/A_produire/A_expedier)
-          // s'appliquent — cas normal de la saisie rapide.
-          ...(data.statut_commande ? { statut_commande: data.statut_commande } : {}),
+          // Toute commande créée sans statut explicite est « Nouvelle » (vérifiée puis
+          // confirmée en fin de journée). Un ancien onglet resté ouvert, ou un import,
+          // ne peut donc plus créer de commande déjà Confirmée par erreur (bug du
+          // 17/11/2026) : une création déjà confirmée doit être demandée explicitement.
+          statut_commande: data.statut_commande || 'Nouvelle',
           ...statutsStock,
         },
       ],
@@ -507,29 +532,8 @@ async function supprimer(id, { confirmerPaiements = false } = {}, req) {
     );
   }
 
-  const reserves = await StockMouvement.aggregate([
-    { $match: { reference_commande_id: commande._id, type: 'reservation' } },
-    {
-      $group: {
-        _id: { produit_id: '$produit_id', variante_id: '$variante_id' },
-        net: { $sum: '$quantite' },
-      },
-    },
-  ]);
-
   await withTransaction(async (session) => {
-    const liberations = reserves
-      .filter((r) => r.net !== 0)
-      .map((r) => ({
-        produit_id: r._id.produit_id,
-        variante_id: r._id.variante_id,
-        pays_id: commande.pays_id,
-        type: 'reservation',
-        quantite: -r.net,
-        reference_commande_id: commande._id,
-        commentaire: `Libération suite à la suppression de la commande ${commande.numero}`,
-        saisi_par: req && req.user && req.user.id,
-      }));
+    const liberations = await mouvementsLiberation(commande, req && req.user && req.user.id, `Libération suite à la suppression de la commande ${commande.numero}`);
     if (liberations.length) await StockMouvement.create(liberations, { session, ordered: true });
 
     // Écrit avant la suppression et dans la même transaction : pas de suppression sans trace.
@@ -638,7 +642,9 @@ async function historique(id) {
 
 const TRANSITIONS_VALIDES = {
   Nouvelle: ['Confirmee', 'Annulee', 'Refusee'],
-  Confirmee: ['Annulee'],
+  // Retour du 17/11/2026 : une commande confirmée peut redevenir « Nouvelle »
+  // (tant que la fabrication et la livraison n'ont pas démarré).
+  Confirmee: ['Nouvelle', 'Annulee'],
   Annulee: [],
   Refusee: [],
 };
@@ -663,9 +669,23 @@ async function changerStatutCommande(id, nouveauStatut, req) {
     );
   }
 
+  // Confirmée → Nouvelle : seulement si rien n'est parti en fabrication ni en livraison,
+  // sinon la commande se retrouverait « Nouvelle » avec un travail déjà engagé.
+  if (commande.statut_commande === 'Confirmee' && nouveauStatut === 'Nouvelle') {
+    if (commande.statut_fabrication !== 'A_produire' || commande.statut_livraison !== 'A_expedier') {
+      throw ApiError.conflict(
+        'Cette commande est déjà en fabrication ou en livraison : remettez d\'abord la fabrication sur « À produire » et la livraison sur « À expédier » pour la repasser en Nouvelle.'
+      );
+    }
+  }
+
   return withTransaction(async (session) => {
     if (nouveauStatut === 'Confirmee') {
       await StockMouvement.create(mouvementsReservation(commande, req.user.id), { session, ordered: true });
+    } else if (nouveauStatut === 'Nouvelle') {
+      // La réservation sera recréée à la prochaine confirmation : on libère celle-ci pour ne pas la compter deux fois.
+      const liberations = await mouvementsLiberation(commande, req.user.id, `Libération : la commande ${commande.numero} repasse en Nouvelle`);
+      if (liberations.length) await StockMouvement.create(liberations, { session, ordered: true });
     }
 
     commande.statut_commande = nouveauStatut;
@@ -766,8 +786,8 @@ async function modifierStatutsEnLot({ ids, statut_commande, statut_fabrication, 
     throw ApiError.badRequest('Choisissez un statut à appliquer');
   }
   // Confirmation en lot de la vérification de fin de journée (retour du 13/11/2026).
-  if (statut_commande && !['Confirmee', 'Annulee'].includes(statut_commande)) {
-    throw ApiError.badRequest('Statut de commande invalide (Confirmée ou Annulée)');
+  if (statut_commande && !['Nouvelle', 'Confirmee', 'Annulee'].includes(statut_commande)) {
+    throw ApiError.badRequest('Statut de commande invalide (Nouvelle, Confirmée ou Annulée)');
   }
   if (statut_fabrication && !STATUTS_FABRICATION.includes(statut_fabrication)) {
     throw ApiError.badRequest('Statut de fabrication invalide');
