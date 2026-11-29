@@ -68,7 +68,7 @@ const LIBELLES_LIVRAISON = {
  * parcours unique et lisible pour le client — il n'a pas à comprendre le
  * modèle de données interne, juste "où en est mon bijou".
  */
-function construireEtapes(commande) {
+function construireEtapes(commande, maintenant = new Date()) {
   if (['Annulee', 'Refusee'].includes(commande.statut_commande)) {
     return {
       probleme: commande.statut_commande === 'Annulee' ? 'Cette commande a été annulée.' : 'Cette commande a été refusée.',
@@ -125,7 +125,100 @@ function construireEtapes(commande) {
     probleme = 'La livraison a rencontré un problème (absence, retour...) : nous vous recontactons pour la suite.';
   }
 
-  return { probleme, etapes };
+  // Détails ajoutés à chaque étape + repérage de l'étape en cours, pour que le client
+  // comprenne ce qui se passe réellement (retour du 29/11/2026 : des clients croyaient
+  // « c'est mon jour de livraison » dès que la date estimée arrivait, alors que le colis
+  // n'était pas encore reçu en pays).
+  const premiereNonAtteinte = etapes.findIndex((e) => !e.atteinte);
+  etapes.forEach((e, i) => {
+    e.description = DESCRIPTIONS_ETAPES[e.cle];
+    e.en_cours = i === premiereNonAtteinte;
+    e.estimation_depassee = !e.atteinte && !!e.date_estimee && jourDe(e.date_estimee) < jourDe(maintenant);
+  });
+  const bloc = situationEtDate(commande, etapes, maintenant); // avant la mise à jour ci-dessous (utilise les dates estimées d'origine)
+  // Une étape en retard décale les suivantes : on ne leur affiche pas de date « dépassée » en cascade.
+  const enRetard = etapes.findIndex((e) => e.estimation_depassee);
+  if (enRetard >= 0) {
+    etapes.forEach((e, i) => {
+      if (i > enRetard && !e.atteinte) { e.date_estimee = null; e.estimation_depassee = false; }
+    });
+  }
+
+  return { probleme, etapes, ...bloc };
+}
+
+const DESCRIPTIONS_ETAPES = {
+  confirmee: 'Nous avons bien enregistré votre commande.',
+  fabrication_terminee: 'Votre bijou est fabriqué et personnalisé.',
+  recue_en_pays: 'Le colis est arrivé dans le pays. La livraison ne peut commencer qu’à partir de cette étape.',
+  en_livraison: 'Le livreur prend votre colis en charge et vous contacte.',
+  livree: 'Vous avez reçu votre bijou.',
+};
+
+// Jour calendaire (UTC = heure d'Abidjan) : on compare des jours, pas des heures.
+function jourDe(date) {
+  const d = new Date(date);
+  return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate());
+}
+
+/**
+ * Texte « où en est mon colis » + bloc de date, dépendant de l'étape réellement atteinte.
+ * Règle clé : tant que le colis n'est pas « Reçue en pays », une date estimée arrivée ou
+ * dépassée n'est PAS une date de livraison — on affiche « à confirmer » plutôt que la date.
+ */
+function situationEtDate(commande, etapes, maintenant) {
+  const etape = (cle) => etapes.find((e) => e.cle === cle);
+  const livree = etape('livree').atteinte;
+  const enLivraison = etape('en_livraison').atteinte;
+  const recue = etape('recue_en_pays').atteinte;
+  const fabriquee = etape('fabrication_terminee').atteinte;
+  const estimee = etape('livree').date_estimee;
+  const estimeeArrivee = !!estimee && jourDe(estimee) <= jourDe(maintenant);
+  const estimeeDepassee = !!estimee && jourDe(estimee) < jourDe(maintenant);
+
+  if (livree) {
+    return {
+      situation: { ton: 'ok', titre: 'Votre commande a été livrée', texte: 'Merci pour votre confiance ! Nous espérons que votre bijou vous plaît.' },
+      eta: { libelle: 'Livrée le', date: etape('livree').date, valeur_texte: null, note: null, a_confirmer: false },
+    };
+  }
+  if (enLivraison) {
+    return {
+      situation: { ton: 'ok', titre: 'Votre colis est en cours de livraison', texte: 'Le livreur a pris votre colis en charge. Gardez votre téléphone allumé : il va vous contacter. Prévoyez le montant à régler (voir « Paiement » plus bas).' },
+      eta: { libelle: 'Livraison en cours', date: null, valeur_texte: 'Votre colis est avec le livreur', note: null, a_confirmer: false },
+    };
+  }
+  if (recue) {
+    return {
+      situation: { ton: 'info', titre: 'Votre colis est arrivé dans le pays', texte: 'Nous avons bien reçu votre colis. Nous préparons sa livraison et nous vous contactons pour convenir du jour. Merci de garder votre téléphone disponible.' },
+      eta: estimeeDepassee
+        ? { libelle: 'Livraison à confirmer', date: null, valeur_texte: 'Nous organisons votre livraison', note: 'Votre colis est bien arrivé dans le pays. Nous vous contactons très prochainement pour fixer le jour de livraison.', a_confirmer: true }
+        : { libelle: 'Livraison prévue', date: estimee, valeur_texte: null, note: 'Nous vous appelons pour confirmer le jour exact de la livraison.', a_confirmer: false },
+    };
+  }
+  if (fabriquee) {
+    return {
+      situation: {
+        ton: 'attente',
+        titre: 'Votre bijou est terminé et en route vers votre pays',
+        texte: 'La fabrication est terminée. Nous attendons maintenant que le colis arrive dans le pays. Tant que l’étape « Reçue en pays » n’est pas validée, la livraison ne peut pas avoir lieu.',
+        avertissement: estimeeArrivee
+          ? 'La date estimée est arrivée, mais votre colis n’est pas encore arrivé dans le pays : il n’est donc pas encore possible de vous livrer. Les délais de transport peuvent varier. Dès que nous recevons le colis, nous vous contactons pour organiser la livraison (en général sous 24 h).'
+          : null,
+      },
+      eta: estimeeArrivee
+        ? { libelle: 'Livraison à confirmer', date: null, valeur_texte: 'En attente de l’arrivée du colis dans le pays', note: 'La date estimée est une simple indication, pas une date de livraison garantie. Nous vous contactons dès réception du colis.', a_confirmer: true }
+        : { libelle: 'Livraison estimée', date: estimee, valeur_texte: null, note: 'Date indicative, non garantie : elle dépend de l’arrivée du colis dans le pays.', a_confirmer: false },
+    };
+  }
+  return {
+    situation: {
+      ton: 'info',
+      titre: 'Votre bijou est en cours de fabrication',
+      texte: 'Nos artisans fabriquent votre bijou sur mesure. Une fois terminé, il est expédié vers votre pays : comptez environ 7 jours de fabrication, puis environ 7 jours de transport. La livraison ne peut commencer qu’après la réception du colis dans le pays.',
+    },
+    eta: { libelle: 'Livraison estimée', date: estimee, valeur_texte: null, note: 'Date indicative, non garantie : elle dépend de la fabrication puis de l’arrivée du colis dans le pays.', a_confirmer: false },
+  };
 }
 
 /**
@@ -151,7 +244,7 @@ async function suivre(numero, telephoneSaisi) {
   const telephoneClient = commande.client_id ? commande.client_id.telephone_whatsapp : '';
   if (!telephoneCorrespond(telephoneClient, telephoneSaisi)) throw ApiError.notFound(MESSAGE_INTROUVABLE);
 
-  const { probleme, etapes } = construireEtapes(commande);
+  const { probleme, etapes, situation, eta } = construireEtapes(commande);
 
   const paiementsValides = commande.paiements.filter((p) => !p.annule);
   const avance = sum(paiementsValides.map((p) => p.montant));
@@ -174,6 +267,8 @@ async function suivre(numero, telephoneSaisi) {
     statut_livraison_libelle: LIBELLES_LIVRAISON[commande.statut_livraison],
     probleme,
     etapes,
+    situation: situation || null,
+    eta: eta || null,
     client: commande.client_id
       ? {
           nom: commande.client_id.nom,
