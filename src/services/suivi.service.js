@@ -147,6 +147,10 @@ function construireEtapes(commande, maintenant = new Date()) {
   return { probleme, etapes, ...bloc };
 }
 
+// Messages d'excuse affichés au client quand le délai estimé est réellement dépassé (retour du 30/11/2026).
+const EXCUSE_RETARD_TRANSIT = 'Nous sommes sincèrement désolés pour cette attente : ce délai n’est pas normal et nous comprenons votre inquiétude. Nous rencontrons actuellement des perturbations logistiques qui ont retardé l’arrivée de certains colis. Nous vérifions la situation de votre commande et revenons vers vous avec une mise à jour. Merci pour votre patience et votre compréhension.';
+const EXCUSE_RETARD_FABRICATION = 'Nous sommes sincèrement désolés pour cette attente : ce délai n’est pas normal et nous comprenons votre inquiétude. Nous rencontrons actuellement un retard dans la fabrication de certaines commandes. Nous vérifions la situation de la vôtre et revenons vers vous avec une mise à jour. Merci pour votre patience et votre compréhension.';
+
 const DESCRIPTIONS_ETAPES = {
   confirmee: 'Nous avons bien enregistré votre commande.',
   fabrication_terminee: 'Votre bijou est fabriqué et personnalisé.',
@@ -190,7 +194,14 @@ function situationEtDate(commande, etapes, maintenant) {
   }
   if (recue) {
     return {
-      situation: { ton: 'info', titre: 'Votre colis est arrivé dans le pays', texte: 'Nous avons bien reçu votre colis. Nous préparons sa livraison et nous vous contactons pour convenir du jour. Merci de garder votre téléphone disponible.' },
+      situation: {
+        ton: 'info',
+        titre: 'Votre colis est arrivé dans le pays',
+        texte: 'Nous avons bien reçu votre colis. Nous préparons sa livraison et nous vous contactons pour convenir du jour. Merci de garder votre téléphone disponible.',
+        avertissement: estimeeDepassee
+          ? 'Nous vous présentons nos excuses : votre colis est bien arrivé, mais sa livraison n’a pas encore été programmée. Nous vous contactons très vite pour convenir du jour. Merci pour votre patience et votre compréhension.'
+          : null,
+      },
       eta: estimeeDepassee
         ? { libelle: 'Livraison à confirmer', date: null, valeur_texte: 'Nous organisons votre livraison', note: 'Votre colis est bien arrivé dans le pays. Nous vous contactons très prochainement pour fixer le jour de livraison.', a_confirmer: true }
         : { libelle: 'Livraison prévue', date: estimee, valeur_texte: null, note: 'Nous vous appelons pour confirmer le jour exact de la livraison.', a_confirmer: false },
@@ -202,9 +213,11 @@ function situationEtDate(commande, etapes, maintenant) {
         ton: 'attente',
         titre: 'Votre bijou est terminé et en route vers votre pays',
         texte: 'La fabrication est terminée. Nous attendons maintenant que le colis arrive dans le pays. Tant que l’étape « Reçue en pays » n’est pas validée, la livraison ne peut pas avoir lieu.',
-        avertissement: estimeeArrivee
-          ? 'La date estimée est arrivée, mais votre colis n’est pas encore arrivé dans le pays : il n’est donc pas encore possible de vous livrer. Les délais de transport peuvent varier. Dès que nous recevons le colis, nous vous contactons pour organiser la livraison (en général sous 24 h).'
-          : null,
+        avertissement: estimeeDepassee
+          ? EXCUSE_RETARD_TRANSIT
+          : estimeeArrivee
+            ? 'La date estimée est arrivée, mais votre colis n’est pas encore arrivé dans le pays : il n’est donc pas encore possible de vous livrer. Les délais de transport peuvent varier. Dès que nous recevons le colis, nous vous contactons pour organiser la livraison (en général sous 24 h).'
+            : null,
       },
       eta: estimeeArrivee
         ? { libelle: 'Livraison à confirmer', date: null, valeur_texte: 'En attente de l’arrivée du colis dans le pays', note: 'La date estimée est une simple indication, pas une date de livraison garantie. Nous vous contactons dès réception du colis.', a_confirmer: true }
@@ -216,6 +229,7 @@ function situationEtDate(commande, etapes, maintenant) {
       ton: 'info',
       titre: 'Votre bijou est en cours de fabrication',
       texte: 'Nos artisans fabriquent votre bijou sur mesure. Une fois terminé, il est expédié vers votre pays : comptez environ 7 jours de fabrication, puis environ 7 jours de transport. La livraison ne peut commencer qu’après la réception du colis dans le pays.',
+      avertissement: etape('fabrication_terminee').date_estimee && jourDe(etape('fabrication_terminee').date_estimee) < jourDe(maintenant) ? EXCUSE_RETARD_FABRICATION : null,
     },
     eta: { libelle: 'Livraison estimée', date: estimee, valeur_texte: null, note: 'Date indicative, non garantie : elle dépend de la fabrication puis de l’arrivée du colis dans le pays.', a_confirmer: false },
   };
