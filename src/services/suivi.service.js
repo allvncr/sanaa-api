@@ -1,4 +1,5 @@
 const Commande = require('../models/Commande');
+const JournalActivite = require('../models/JournalActivite');
 const ApiError = require('../utils/ApiError');
 const { toDecimal, sum } = require('../utils/money');
 
@@ -28,9 +29,10 @@ function telephoneCorrespond(telephoneClient, telephoneSaisi) {
     .some((candidat) => candidat.slice(-6) === suffixeSaisi || candidat.slice(-4) === saisi.slice(-4));
 }
 
-// Délais moyens communiqués au client (retour V0.1, 29/09/2026) — utilisés pour
-// estimer les jalons non encore atteints ; dès qu'un jalon est réellement
-// atteint, sa date réelle horodatée prend le pas sur l'estimation.
+// Délais moyens (retour V0.1, 29/09/2026). Depuis le 06/12/2026 ils ne servent PLUS à
+// afficher des dates au client (des clients prenaient l'« estimation » pour une date
+// promise) : seules les vraies dates de chaque étape sont montrées. Ils servent
+// uniquement à détecter qu'une commande a pris du retard, pour afficher un message d'excuse.
 const UN_JOUR_MS = 24 * 60 * 60 * 1000;
 const JOURS_FABRICATION = 7;
 // Transit porté de 5 à 7 jours (retour du 07/11/2026) : à 5 jours, des clients
@@ -63,12 +65,62 @@ const LIBELLES_LIVRAISON = {
   Retour_echec: 'Retour / échec de livraison',
 };
 
+const DESCRIPTIONS_ETAPES = {
+  confirmee: 'Nous avons bien enregistré votre commande.',
+  fabrication_lancee: 'Votre bijou est envoyé en fabrication : nos artisans le réalisent sur mesure.',
+  fabrication_terminee: 'Votre bijou est fabriqué et personnalisé.',
+  recue_en_pays: 'Le colis est arrivé dans le pays. La livraison ne peut commencer qu’à partir de cette étape.',
+  en_livraison: 'Le livreur prend votre colis en charge et vous contacte.',
+  livree: 'Vous avez reçu votre bijou.',
+};
+
+/**
+ * Date réelle de chaque étape. Les commandes récentes portent leurs dates (champs
+ * date_*) ; pour les plus anciennes — ou pour « Fabrication lancée », ajoutée le 06/12/2026 —
+ * on retrouve le jour du changement de statut dans le journal d'activité. Une seule
+ * requête, uniquement les statuts (pas les instantanés complets de la commande).
+ */
+async function datesDepuisJournal(commande) {
+  const entrees = await JournalActivite.find(
+    { entite: 'Commande', entite_id: commande._id },
+    {
+      date: 1,
+      'avant.statut_commande': 1, 'apres.statut_commande': 1,
+      'avant.statut_fabrication': 1, 'apres.statut_fabrication': 1,
+      'avant.statut_livraison': 1, 'apres.statut_livraison': 1,
+    }
+  ).sort({ date: 1 }).lean();
+
+  // `premiere` : on garde la 1re fois où le statut est atteint ; sinon la dernière (la remise en
+  // « En livraison » ou « Terminée » après une reprise est le vrai jalon).
+  const trouve = {};
+  const noter = (cle, date, premiere) => {
+    if (premiere && trouve[cle]) return;
+    trouve[cle] = date;
+  };
+  entrees.forEach((e) => {
+    const avant = e.avant || {};
+    const apres = e.apres || {};
+    const passe = (champ, valeur) => apres[champ] === valeur && avant[champ] !== valeur;
+    if (passe('statut_commande', 'Confirmee')) noter('confirmee', e.date, false);
+    if (passe('statut_fabrication', 'En_fabrication')) noter('fabrication_lancee', e.date, true);
+    if (passe('statut_fabrication', 'Terminee')) noter('fabrication_terminee', e.date, false);
+    if (passe('statut_livraison', 'Recue_en_pays')) noter('recue_en_pays', e.date, true);
+    if (passe('statut_livraison', 'En_livraison')) noter('en_livraison', e.date, false);
+    if (passe('statut_livraison', 'Livree')) noter('livree', e.date, false);
+  });
+  return trouve;
+}
+
 /**
  * Réduit les trois statuts internes (commande/fabrication/livraison) à un
  * parcours unique et lisible pour le client — il n'a pas à comprendre le
  * modèle de données interne, juste "où en est mon bijou".
+ *
+ * Retour du 06/12/2026 : le client ne reçoit plus aucune date « estimée », seulement la vraie
+ * date de chaque étape déjà franchie. L'étape suivante est mise en évidence, sans date.
  */
-function construireEtapes(commande, maintenant = new Date()) {
+function construireEtapes(commande, datesJournal = {}, maintenant = new Date()) {
   if (['Annulee', 'Refusee'].includes(commande.statut_commande)) {
     return {
       probleme: commande.statut_commande === 'Annulee' ? 'Cette commande a été annulée.' : 'Cette commande a été refusée.',
@@ -76,47 +128,41 @@ function construireEtapes(commande, maintenant = new Date()) {
     };
   }
 
-  const fabricationAtteinte = { A_produire: 1, En_fabrication: 1, Terminee: 2, Erreur: 0 }[commande.statut_fabrication] || 0;
-  const livraisonRang = { A_expedier: 0, Recue_en_pays: 1, En_livraison: 2, Livree: 3, Retour_echec: 0 }[commande.statut_livraison] || 0;
+  // Erreur = défaut constaté APRÈS la fabrication : l'étape « lancée » est franchie, pas « terminée ».
+  const fabricationRang = { A_produire: 0, En_fabrication: 1, Erreur: 1, Terminee: 2 }[commande.statut_fabrication] || 0;
+  let livraisonRang = { A_expedier: 0, Recue_en_pays: 1, En_livraison: 2, Livree: 3 }[commande.statut_livraison];
+  if (livraisonRang === undefined) {
+    // Retour / échec : on garde les étapes réellement franchies avant le problème.
+    livraisonRang = commande.date_debut_livraison ? 2 : commande.date_recue_en_pays ? 1 : 0;
+  }
 
-  // Chaque estimation part de la meilleure date connue à ce stade (réelle si le
-  // jalon précédent est atteint, sinon déjà elle-même une estimation) — la chaîne
-  // se resserre au fur et à mesure que les vraies dates arrivent.
-  const dateFabricationTerminee = commande.date_fabrication_terminee || ajouterJours(commande.createdAt, JOURS_FABRICATION);
-  const dateRecueEnPays = commande.date_recue_en_pays || ajouterJours(dateFabricationTerminee, JOURS_TRANSIT);
-  const dateLivraisonEstimee = commande.date_livraison || prochainJourLivrable(ajouterJours(dateRecueEnPays, 1));
+  const date = (champ, cle) => commande[champ] || datesJournal[cle] || null;
+  const dates = {
+    confirmee: datesJournal.confirmee || commande.createdAt,
+    fabrication_lancee: date('date_fabrication_lancee', 'fabrication_lancee'),
+    fabrication_terminee: date('date_fabrication_terminee', 'fabrication_terminee'),
+    recue_en_pays: date('date_recue_en_pays', 'recue_en_pays'),
+    en_livraison: date('date_debut_livraison', 'en_livraison'),
+    livree: date('date_livraison', 'livree'),
+  };
 
-  const etapes = [
-    { cle: 'confirmee', libelle: 'Commande confirmée', atteinte: true, date: commande.createdAt, date_estimee: null },
-    {
-      cle: 'fabrication_terminee',
-      libelle: 'Fabrication terminée',
-      atteinte: fabricationAtteinte >= 2,
-      date: fabricationAtteinte >= 2 ? commande.date_fabrication_terminee : null,
-      date_estimee: fabricationAtteinte >= 2 ? null : dateFabricationTerminee,
-    },
-    {
-      cle: 'recue_en_pays',
-      libelle: 'Reçue en pays',
-      atteinte: livraisonRang >= 1,
-      date: livraisonRang >= 1 ? commande.date_recue_en_pays : null,
-      date_estimee: livraisonRang >= 1 ? null : dateRecueEnPays,
-    },
-    {
-      cle: 'en_livraison',
-      libelle: 'En livraison',
-      atteinte: livraisonRang >= 2,
-      date: livraisonRang >= 2 ? commande.date_debut_livraison : null,
-      date_estimee: livraisonRang >= 2 ? null : dateLivraisonEstimee,
-    },
-    {
-      cle: 'livree',
-      libelle: 'Livrée',
-      atteinte: livraisonRang >= 3,
-      date: livraisonRang >= 3 ? commande.date_livraison : null,
-      date_estimee: livraisonRang >= 3 ? null : dateLivraisonEstimee,
-    },
+  const definitions = [
+    ['confirmee', 'Commande confirmée', true],
+    ['fabrication_lancee', 'Fabrication lancée', fabricationRang >= 1],
+    ['fabrication_terminee', 'Fabrication terminée', fabricationRang >= 2],
+    ['recue_en_pays', 'Reçue en pays', livraisonRang >= 1],
+    ['en_livraison', 'En livraison', livraisonRang >= 2],
+    ['livree', 'Livrée', livraisonRang >= 3],
   ];
+  const premiereNonAtteinte = definitions.findIndex(([, , atteinte]) => !atteinte);
+  const etapes = definitions.map(([cle, libelle, atteinte], i) => ({
+    cle,
+    libelle,
+    atteinte,
+    date: atteinte ? dates[cle] : null, // jamais de date pour une étape non franchie
+    description: DESCRIPTIONS_ETAPES[cle],
+    en_cours: i === premiereNonAtteinte,
+  }));
 
   let probleme = null;
   if (commande.statut_fabrication === 'Erreur') {
@@ -125,39 +171,18 @@ function construireEtapes(commande, maintenant = new Date()) {
     probleme = 'La livraison a rencontré un problème (absence, retour...) : nous vous recontactons pour la suite.';
   }
 
-  // Détails ajoutés à chaque étape + repérage de l'étape en cours, pour que le client
-  // comprenne ce qui se passe réellement (retour du 29/11/2026 : des clients croyaient
-  // « c'est mon jour de livraison » dès que la date estimée arrivait, alors que le colis
-  // n'était pas encore reçu en pays).
-  const premiereNonAtteinte = etapes.findIndex((e) => !e.atteinte);
-  etapes.forEach((e, i) => {
-    e.description = DESCRIPTIONS_ETAPES[e.cle];
-    e.en_cours = i === premiereNonAtteinte;
-    e.estimation_depassee = !e.atteinte && !!e.date_estimee && jourDe(e.date_estimee) < jourDe(maintenant);
-  });
-  const bloc = situationEtDate(commande, etapes, maintenant); // avant la mise à jour ci-dessous (utilise les dates estimées d'origine)
-  // Une étape en retard décale les suivantes : on ne leur affiche pas de date « dépassée » en cascade.
-  const enRetard = etapes.findIndex((e) => e.estimation_depassee);
-  if (enRetard >= 0) {
-    etapes.forEach((e, i) => {
-      if (i > enRetard && !e.atteinte) { e.date_estimee = null; e.estimation_depassee = false; }
-    });
-  }
+  // Estimations INTERNES (jamais envoyées au client) : servent seulement à repérer un retard.
+  const fabricationEstimee = dates.fabrication_terminee || ajouterJours(commande.createdAt, JOURS_FABRICATION);
+  const recueEstimee = dates.recue_en_pays || ajouterJours(fabricationEstimee, JOURS_TRANSIT);
+  const livraisonEstimee = dates.livree || prochainJourLivrable(ajouterJours(recueEstimee, 1));
 
-  return { probleme, etapes, ...bloc };
+  const situation = situationClient(etapes, { fabricationEstimee, livraisonEstimee }, maintenant);
+  return { probleme, etapes, situation };
 }
 
-// Messages d'excuse affichés au client quand le délai estimé est réellement dépassé (retour du 30/11/2026).
+// Messages d'excuse affichés au client quand le délai habituel est réellement dépassé (retour du 30/11/2026).
 const EXCUSE_RETARD_TRANSIT = 'Nous sommes sincèrement désolés pour cette attente : ce délai n’est pas normal et nous comprenons votre inquiétude. Nous rencontrons actuellement des perturbations logistiques qui ont retardé l’arrivée de certains colis. Nous vérifions la situation de votre commande et revenons vers vous avec une mise à jour. Merci pour votre patience et votre compréhension.';
 const EXCUSE_RETARD_FABRICATION = 'Nous sommes sincèrement désolés pour cette attente : ce délai n’est pas normal et nous comprenons votre inquiétude. Nous rencontrons actuellement un retard dans la fabrication de certaines commandes. Nous vérifions la situation de la vôtre et revenons vers vous avec une mise à jour. Merci pour votre patience et votre compréhension.';
-
-const DESCRIPTIONS_ETAPES = {
-  confirmee: 'Nous avons bien enregistré votre commande.',
-  fabrication_terminee: 'Votre bijou est fabriqué et personnalisé.',
-  recue_en_pays: 'Le colis est arrivé dans le pays. La livraison ne peut commencer qu’à partir de cette étape.',
-  en_livraison: 'Le livreur prend votre colis en charge et vous contacte.',
-  livree: 'Vous avez reçu votre bijou.',
-};
 
 // Jour calendaire (UTC = heure d'Abidjan) : on compare des jours, pas des heures.
 function jourDe(date) {
@@ -166,72 +191,57 @@ function jourDe(date) {
 }
 
 /**
- * Texte « où en est mon colis » + bloc de date, dépendant de l'étape réellement atteinte.
- * Règle clé : tant que le colis n'est pas « Reçue en pays », une date estimée arrivée ou
- * dépassée n'est PAS une date de livraison — on affiche « à confirmer » plutôt que la date.
+ * Texte « où en est mon colis », dépendant de l'étape réellement atteinte. Aucune date n'est
+ * affichée ici : tant que le colis n'est pas « Reçue en pays », la livraison ne peut pas avoir lieu.
  */
-function situationEtDate(commande, etapes, maintenant) {
-  const etape = (cle) => etapes.find((e) => e.cle === cle);
-  const livree = etape('livree').atteinte;
-  const enLivraison = etape('en_livraison').atteinte;
-  const recue = etape('recue_en_pays').atteinte;
-  const fabriquee = etape('fabrication_terminee').atteinte;
-  const estimee = etape('livree').date_estimee;
-  const estimeeArrivee = !!estimee && jourDe(estimee) <= jourDe(maintenant);
-  const estimeeDepassee = !!estimee && jourDe(estimee) < jourDe(maintenant);
+function situationClient(etapes, estimations, maintenant) {
+  const atteinte = (cle) => etapes.find((e) => e.cle === cle).atteinte;
+  const aujourdhui = jourDe(maintenant);
+  const livraisonArrivee = jourDe(estimations.livraisonEstimee) <= aujourdhui;
+  const livraisonDepassee = jourDe(estimations.livraisonEstimee) < aujourdhui;
 
-  if (livree) {
+  if (atteinte('livree')) {
+    return { ton: 'ok', titre: 'Votre commande a été livrée', texte: 'Merci pour votre confiance ! Nous espérons que votre bijou vous plaît.' };
+  }
+  if (atteinte('en_livraison')) {
+    return { ton: 'ok', titre: 'Votre colis est en cours de livraison', texte: 'Le livreur a pris votre colis en charge. Gardez votre téléphone allumé : il va vous contacter. Prévoyez le montant à régler (voir « Paiement » plus bas).' };
+  }
+  if (atteinte('recue_en_pays')) {
     return {
-      situation: { ton: 'ok', titre: 'Votre commande a été livrée', texte: 'Merci pour votre confiance ! Nous espérons que votre bijou vous plaît.' },
-      eta: { libelle: 'Livrée le', date: etape('livree').date, valeur_texte: null, note: null, a_confirmer: false },
+      ton: 'info',
+      titre: 'Votre colis est arrivé dans le pays',
+      texte: 'Nous avons bien reçu votre colis. Nous préparons sa livraison et nous vous contactons pour convenir du jour. Merci de garder votre téléphone disponible.',
+      avertissement: livraisonDepassee
+        ? 'Nous vous présentons nos excuses : votre colis est bien arrivé, mais sa livraison n’a pas encore été programmée. Nous vous contactons très vite pour convenir du jour. Merci pour votre patience et votre compréhension.'
+        : null,
     };
   }
-  if (enLivraison) {
+  if (atteinte('fabrication_terminee')) {
     return {
-      situation: { ton: 'ok', titre: 'Votre colis est en cours de livraison', texte: 'Le livreur a pris votre colis en charge. Gardez votre téléphone allumé : il va vous contacter. Prévoyez le montant à régler (voir « Paiement » plus bas).' },
-      eta: { libelle: 'Livraison en cours', date: null, valeur_texte: 'Votre colis est avec le livreur', note: null, a_confirmer: false },
-    };
-  }
-  if (recue) {
-    return {
-      situation: {
-        ton: 'info',
-        titre: 'Votre colis est arrivé dans le pays',
-        texte: 'Nous avons bien reçu votre colis. Nous préparons sa livraison et nous vous contactons pour convenir du jour. Merci de garder votre téléphone disponible.',
-        avertissement: estimeeDepassee
-          ? 'Nous vous présentons nos excuses : votre colis est bien arrivé, mais sa livraison n’a pas encore été programmée. Nous vous contactons très vite pour convenir du jour. Merci pour votre patience et votre compréhension.'
+      ton: 'attente',
+      titre: 'Votre bijou est terminé et en route vers votre pays',
+      texte: 'La fabrication est terminée. Nous attendons maintenant que le colis arrive dans le pays. Tant que l’étape « Reçue en pays » n’est pas validée, la livraison ne peut pas avoir lieu.',
+      avertissement: livraisonDepassee
+        ? EXCUSE_RETARD_TRANSIT
+        : livraisonArrivee
+          ? 'Votre colis n’est pas encore arrivé dans le pays : il n’est donc pas encore possible de vous livrer. Les délais de transport peuvent varier. Dès que nous recevons le colis, nous vous contactons pour organiser la livraison (en général sous 24 h).'
           : null,
-      },
-      eta: estimeeDepassee
-        ? { libelle: 'Livraison à confirmer', date: null, valeur_texte: 'Nous organisons votre livraison', note: 'Votre colis est bien arrivé dans le pays. Nous vous contactons très prochainement pour fixer le jour de livraison.', a_confirmer: true }
-        : { libelle: 'Livraison prévue', date: estimee, valeur_texte: null, note: 'Nous vous appelons pour confirmer le jour exact de la livraison.', a_confirmer: false },
     };
   }
-  if (fabriquee) {
+  const fabricationEnRetard = jourDe(estimations.fabricationEstimee) < aujourdhui ? EXCUSE_RETARD_FABRICATION : null;
+  if (atteinte('fabrication_lancee')) {
     return {
-      situation: {
-        ton: 'attente',
-        titre: 'Votre bijou est terminé et en route vers votre pays',
-        texte: 'La fabrication est terminée. Nous attendons maintenant que le colis arrive dans le pays. Tant que l’étape « Reçue en pays » n’est pas validée, la livraison ne peut pas avoir lieu.',
-        avertissement: estimeeDepassee
-          ? EXCUSE_RETARD_TRANSIT
-          : estimeeArrivee
-            ? 'La date estimée est arrivée, mais votre colis n’est pas encore arrivé dans le pays : il n’est donc pas encore possible de vous livrer. Les délais de transport peuvent varier. Dès que nous recevons le colis, nous vous contactons pour organiser la livraison (en général sous 24 h).'
-            : null,
-      },
-      eta: estimeeArrivee
-        ? { libelle: 'Livraison à confirmer', date: null, valeur_texte: 'En attente de l’arrivée du colis dans le pays', note: 'La date estimée est une simple indication, pas une date de livraison garantie. Nous vous contactons dès réception du colis.', a_confirmer: true }
-        : { libelle: 'Livraison estimée', date: estimee, valeur_texte: null, note: 'Date indicative, non garantie : elle dépend de l’arrivée du colis dans le pays.', a_confirmer: false },
-    };
-  }
-  return {
-    situation: {
       ton: 'info',
       titre: 'Votre bijou est en cours de fabrication',
       texte: 'Nos artisans fabriquent votre bijou sur mesure. Une fois terminé, il est expédié vers votre pays : comptez environ 7 jours de fabrication, puis environ 7 jours de transport. La livraison ne peut commencer qu’après la réception du colis dans le pays.',
-      avertissement: etape('fabrication_terminee').date_estimee && jourDe(etape('fabrication_terminee').date_estimee) < jourDe(maintenant) ? EXCUSE_RETARD_FABRICATION : null,
-    },
-    eta: { libelle: 'Livraison estimée', date: estimee, valeur_texte: null, note: 'Date indicative, non garantie : elle dépend de la fabrication puis de l’arrivée du colis dans le pays.', a_confirmer: false },
+      avertissement: fabricationEnRetard,
+    };
+  }
+  return {
+    ton: 'info',
+    titre: 'Votre commande est confirmée',
+    texte: 'Nous préparons le lancement de la fabrication de votre bijou sur mesure. Dès qu’elle est lancée, cette page affiche la date de lancement. Comptez ensuite environ 7 jours de fabrication, puis environ 7 jours de transport.',
+    avertissement: fabricationEnRetard,
   };
 }
 
@@ -258,7 +268,8 @@ async function suivre(numero, telephoneSaisi) {
   const telephoneClient = commande.client_id ? commande.client_id.telephone_whatsapp : '';
   if (!telephoneCorrespond(telephoneClient, telephoneSaisi)) throw ApiError.notFound(MESSAGE_INTROUVABLE);
 
-  const { probleme, etapes, situation, eta } = construireEtapes(commande);
+  const datesJournal = await datesDepuisJournal(commande);
+  const { probleme, etapes, situation } = construireEtapes(commande, datesJournal);
 
   const paiementsValides = commande.paiements.filter((p) => !p.annule);
   const avance = sum(paiementsValides.map((p) => p.montant));
@@ -282,7 +293,6 @@ async function suivre(numero, telephoneSaisi) {
     probleme,
     etapes,
     situation: situation || null,
-    eta: eta || null,
     client: commande.client_id
       ? {
           nom: commande.client_id.nom,
@@ -319,4 +329,4 @@ async function suivre(numero, telephoneSaisi) {
   };
 }
 
-module.exports = { suivre };
+module.exports = { suivre, construireEtapes };

@@ -710,7 +710,10 @@ async function changerStatutFabrication(id, nouveauStatut) {
   }
 
   commande.statut_fabrication = nouveauStatut;
-  if (nouveauStatut === 'Terminee') {
+  if (nouveauStatut === 'En_fabrication') {
+    // Ne jamais écraser : un retour à « En fabrication » après une erreur garde la date du vrai lancement.
+    if (!commande.date_fabrication_lancee) commande.date_fabrication_lancee = new Date();
+  } else if (nouveauStatut === 'Terminee') {
     commande.date_fabrication_terminee = new Date();
   } else if (nouveauStatut === 'Erreur') {
     commande.date_fabrication_erreur = new Date();

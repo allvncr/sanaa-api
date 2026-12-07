@@ -16,6 +16,8 @@ const JournalActiviteSchema = new Schema(
 );
 
 JournalActiviteSchema.index({ pays_id: 1, date: -1 });
+// Historique d'une commande et suivi client (dates réelles des étapes) : lecture par entité.
+JournalActiviteSchema.index({ entite: 1, entite_id: 1, date: 1 });
 // Politique de rétention optionnelle (TTL) — désactivée par défaut ; à activer en
 // production si le volume le justifie (section 3.8), ex. purge après 24 mois :
 // JournalActiviteSchema.index({ date: 1 }, { expireAfterSeconds: 60 * 60 * 24 * 730 });

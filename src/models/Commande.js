@@ -99,6 +99,10 @@ const CommandeSchema = new Schema(
     // Horodatage des jalons clés (retour V0.1 : SANAA veut savoir "quand" pour
     // chaque étape, pas seulement l'état courant). Renseignés automatiquement
     // par commande.service.js à chaque transition concernée.
+    // Jour où la commande est passée « En fabrication » (suivi client du 06/12/2026 :
+    // chaque étape affiche sa vraie date). Absente des commandes plus anciennes : le
+    // service de suivi la retrouve alors dans le journal d'activité.
+    date_fabrication_lancee: { type: Date },
     date_fabrication_terminee: { type: Date },
     date_fabrication_erreur: { type: Date },
     date_recue_en_pays: { type: Date },
