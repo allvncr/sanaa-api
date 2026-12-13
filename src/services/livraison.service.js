@@ -26,6 +26,28 @@ const POPULATE_COMMANDE = {
   ],
 };
 
+/**
+ * Reste à payer et frais dus tels qu'avant la remise d'un colis livré : le solde
+ * encaissé à la livraison ramène le reste à zéro, alors que la fiche (point avec
+ * le livreur) a besoin du montant qui était à percevoir. Sont ignorés les soldes
+ * saisis au moment de la livraison ou après ; sans horodatage sur l'entrée
+ * (commande passée « Livrée » à la main), ceux du jour de la tournée ou après.
+ */
+function montantsAvantLivraison(obj, livraison, fraisStandard) {
+  const seuil = livraison.livree_le
+    ? new Date(livraison.livree_le).getTime() - 5 * 60 * 1000
+    : new Date(`${livraison.jour}T00:00:00Z`).getTime();
+  const dejaRegle = (obj.paiements || [])
+    .filter((p) => !p.annule && !(p.type === 'solde' && new Date(p.date_paiement).getTime() >= seuil))
+    .reduce((s, p) => s.plus(toDecimal(p.montant)), toDecimal(0));
+  const reste = toDecimal(obj.total).minus(toDecimal(obj.reduction || 0)).minus(dejaRegle);
+  const surplus = reste.isNegative() ? reste.negated().toNumber() : 0;
+  return {
+    reste: (reste.isNegative() ? toDecimal(0) : reste).toFixed(2),
+    frais_du: Math.max(0, fraisStandard - surplus),
+  };
+}
+
 function formater(livraison) {
   const c = livraison.commande_id;
   // Le statut de la commande fait foi (retour terrain 05/10/2026) : si l'équipe
@@ -74,6 +96,7 @@ function formater(livraison) {
       surplus_regle: obj.surplus_regle,
       frais_livraison_standard: fraisStandard,
       frais_livraison_du: Math.max(0, fraisStandard - surplus),
+      avant_livraison: livree ? montantsAvantLivraison(obj, livraison, fraisStandard) : null,
       client: obj.client_id
         ? {
             nom: obj.client_id.nom,

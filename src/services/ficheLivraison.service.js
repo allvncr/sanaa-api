@@ -1,5 +1,6 @@
 const PDFDocument = require('pdfkit');
 const Pays = require('../models/Pays');
+const Livraison = require('../models/Livraison');
 const ApiError = require('../utils/ApiError');
 const livraisonService = require('./livraison.service');
 
@@ -26,8 +27,10 @@ function ligneFiche(l, symbole) {
   const c = l.commande;
   const client = c.client || {};
   const net = nombre(c.total) - nombre(c.reduction);
-  const reste = nombre(c.reste_a_payer);
-  const fraisDus = nombre(c.frais_livraison_du);
+  // Colis livré : les montants d'avant la remise, sinon tout afficherait « Payé ».
+  const avant = c.avant_livraison;
+  const reste = nombre(avant ? avant.reste : c.reste_a_payer);
+  const fraisDus = nombre(avant ? avant.frais_du : c.frais_livraison_du);
   const fraisStandard = nombre(c.frais_livraison_standard);
   const aPercevoir = reste + fraisDus;
   const articles = (c.lignes || []).map((p) => {
@@ -45,7 +48,7 @@ function ligneFiche(l, symbole) {
     reste: reste > 0 ? montant(reste) : 'Payé',
     livraison: fraisDus > 0 ? montant(fraisDus) : (fraisStandard > 0 ? 'Payée' : '—'),
     aPercevoir: aPercevoir > 0 ? montant(aPercevoir) : '0',
-    aPercevoirNum: aPercevoir,
+    resteNum: reste,
     symbole,
   };
 }
@@ -66,9 +69,10 @@ const COLONNES = [
 /**
  * Fiche de livraison d'une journée (retour du 19/10/2026) : PDF A4 paysage à
  * remettre au livreur — une ligne par colis avec client, téléphone, adresse,
- * bijou(x), prix du bijou, reste à payer, frais de livraison et le total à
- * percevoir, plus une colonne vide à cocher/signer. Les colis déjà livrés ne
- * figurent pas (ils n'ont plus rien à faire sur la tournée).
+ * bijou(x), prix du bijou, reste à payer, frais de livraison et le montant à
+ * percevoir, plus une colonne à cocher/signer. Tous les colis du jour figurent,
+ * livrés compris : la fiche sert aussi à faire le point avec le livreur. Le total
+ * est celui que SANAA doit recevoir (reste à payer, sans les frais de livraison).
  */
 async function genererFiche({ jour, pays_id }) {
   if (!FORMAT_JOUR.test(String(jour || ''))) throw ApiError.badRequest('Jour invalide (format attendu : AAAA-MM-JJ)');
@@ -79,11 +83,29 @@ async function genererFiche({ jour, pays_id }) {
   const symbole = pays.devise_locale_id ? pays.devise_locale_id.symbole || pays.devise_locale_id.code : '';
 
   const livraisons = await livraisonService.lister({ du: jour, au: jour, pays_id });
-  const aLivrer = livraisons.filter((l) => l.commande && !l.livree);
-  if (aLivrer.length === 0) throw ApiError.notFound('Aucune livraison à effectuer ce jour-là pour ce pays');
+  const colis = livraisons.filter((l) => l.commande);
+  if (colis.length === 0) throw ApiError.notFound('Aucune livraison prévue ce jour-là pour ce pays');
 
-  const lignes = aLivrer.map((l, i) => ({ rang: String(i + 1), ...ligneFiche(l, symbole), emargement: '' }));
-  const totalAPercevoir = lignes.reduce((s, l) => s + l.aPercevoirNum, 0);
+  // Un colis reprogrammé à une date ultérieure sans avoir été remis ce jour-là ne
+  // doit pas compter comme livré ici, même si la commande l'est depuis.
+  const reportes = new Set(
+    (await Livraison.find({ pays_id, commande_id: { $in: colis.map((l) => l.commande._id) }, jour: { $gt: jour } }).select('commande_id'))
+      .map((l) => String(l.commande_id))
+  );
+  const jourPasse = jour < new Date().toISOString().slice(0, 10);
+
+  const lignes = colis.map((l, i) => {
+    const reporte = !l.livree_le && reportes.has(String(l.commande._id));
+    const livre = l.livree && !reporte;
+    let emargement = jourPasse ? 'Non livré' : '';
+    if (reporte) emargement = 'Reporté';
+    if (livre) emargement = 'Livré';
+    return { rang: String(i + 1), ...ligneFiche(l, symbole), livre, emargement };
+  });
+  const somme = (liste) => liste.reduce((s, l) => s + l.resteNum, 0);
+  const totalARecevoir = somme(lignes);
+  const livres = lignes.filter((l) => l.livre);
+  const nonLivres = lignes.filter((l) => !l.livre);
 
   const doc = new PDFDocument({ size: 'A4', layout: 'landscape', margin: 30, info: { Title: `Fiche de livraison ${jour}`, Author: 'SANAA' } });
   const morceaux = [];
@@ -98,7 +120,7 @@ async function genererFiche({ jour, pays_id }) {
   function enteteDocument() {
     doc.fillColor(BRUN).font('Helvetica-Bold').fontSize(18).text('SANAA', gauche, 28, { continued: true });
     doc.fillColor(NOIR).font('Helvetica').fontSize(12).text(`   Fiche de livraison — ${pays.nom}`);
-    doc.fillColor(GRIS).fontSize(10).text(`${jourLong(jour)}  ·  ${lignes.length} colis  ·  Total à percevoir : ${montant(totalAPercevoir)} ${symbole}`, gauche, 50);
+    doc.fillColor(GRIS).fontSize(10).text(`${jourLong(jour)}  ·  ${lignes.length} colis  ·  Total à recevoir : ${montant(totalARecevoir)} ${symbole}`, gauche, 50);
     return 70;
   }
 
@@ -131,7 +153,7 @@ async function genererFiche({ jour, pays_id }) {
       if (col.cle === 'client') {
         doc.fillColor(NOIR).font('Helvetica-Bold').fontSize(8.5).text(l.client, x + PADDING, y + PADDING, opts);
         doc.fillColor(NOIR).font('Helvetica').fontSize(9).text(l.telephone, x + PADDING, doc.y, opts);
-      } else if (col.cle === 'emargement') {
+      } else if (col.cle === 'emargement' && !l.emargement) {
         doc.save().lineWidth(0.6).strokeColor(GRIS).rect(x + PADDING, y + PADDING + 2, 11, 11).stroke().restore();
         doc.save().lineWidth(0.4).strokeColor(FILET).moveTo(x + PADDING, y + h - PADDING - 4).lineTo(x + col.largeur - PADDING, y + h - PADDING - 4).stroke().restore();
       } else {
@@ -156,12 +178,17 @@ async function genererFiche({ jour, pays_id }) {
   });
 
   // Total
-  if (y + 40 > bas()) { doc.addPage(); y = 30; }
+  if (y + 56 > bas()) { doc.addPage(); y = 30; }
   y += 10;
+  const droite = { width: largeurTotale, align: 'right' };
   doc.fillColor(NOIR).font('Helvetica-Bold').fontSize(11)
-    .text(`Total à percevoir sur la journée : ${montant(totalAPercevoir)} ${symbole}`, gauche, y, { width: largeurTotale, align: 'right' });
+    .text(`Total à recevoir sur la journée : ${montant(totalARecevoir)} ${symbole}`, gauche, y, droite);
+  if (livres.length > 0 || jourPasse) {
+    doc.fontSize(9)
+      .text(`Livrés : ${livres.length} colis, ${montant(somme(livres))} ${symbole}  ·  Non livrés : ${nonLivres.length} colis, ${montant(somme(nonLivres))} ${symbole}`, gauche, doc.y + 3, droite);
+  }
   doc.fillColor(GRIS).font('Helvetica').fontSize(8)
-    .text('« À percevoir » = reste à payer sur le bijou + frais de livraison (hors frais déjà réglés d\'avance). « Payé » / « Payée » : rien à demander au client.', gauche, doc.y + 4, { width: largeurTotale, align: 'right' });
+    .text('« Total à recevoir » = somme des « Reste à payer », sans les frais de livraison. « À percevoir » = ce que le client verse (reste à payer + livraison). « Payé » / « Payée » : rien à demander au client.', gauche, doc.y + 4, droite);
 
   doc.end();
   await fini;
